@@ -143,6 +143,43 @@ pub struct TerminalBackend {
     last_content: RenderableContent,
 }
 
+/// Only permit standard HTTP(S) URLs with a non-empty host; block local `file://`
+/// and custom schemes that terminal output could otherwise trigger with a click.
+pub fn is_safe_http_url(url: &str) -> bool {
+    if url.len() > 2048
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.starts_with('/')
+                && !rest.starts_with('\\')
+        })
+}
+
+/// Encode clipboard text for the PTY, honoring `TermMode::BRACKETED_PASTE`
+/// (`\x1b[?2004h`). In bracketed mode ESC, C1 CSI and NUL are removed so pasted text
+/// cannot end the paste early with `\x1b[201~` or inject escape sequences
+/// ("pastejacking").
+pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let sanitized: String = text
+            .chars()
+            .filter(|&c| c != '\x1b' && c != '\u{009b}' && c != '\0')
+            .collect();
+        let mut out = Vec::with_capacity(sanitized.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(sanitized.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
 impl TerminalBackend {
     pub fn new(
         id: u64,
@@ -185,7 +222,9 @@ impl TerminalBackend {
             EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
         let notifier = Notifier(pty_event_loop.channel());
         let pty_notifier = Notifier(pty_event_loop.channel());
-        let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
+        // Only http(s) links are detected; terminal output must not be able to make a
+        // click open file://, ssh:, custom protocol handlers and similar targets.
+        let url_regex = RegexSearch::new(r#"(https://|http://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
         let _pty_event_loop_thread = pty_event_loop.spawn();
         let _pty_event_subscription = std::thread::Builder::new()
             .name(format!("pty_event_subscription_{}", id))
@@ -338,9 +377,10 @@ impl TerminalBackend {
                 }
             }
 
-            open::that(url).unwrap_or_else(|_| {
-                panic!("link opening is failed");
-            })
+            // A failing system handler must not take the whole application down.
+            if is_safe_http_url(&url) {
+                let _ = open::that(url);
+            }
         }
     }
 
@@ -597,5 +637,46 @@ pub struct EventProxy(mpsc::Sender<Event>);
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         let _ = self.0.send(event.clone());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::{encode_paste, is_safe_http_url};
+
+    #[test]
+    fn only_http_urls_with_a_host_are_opened() {
+        assert!(is_safe_http_url("https://example.com/path?q=1"));
+        assert!(is_safe_http_url("http://example.com"));
+        for url in [
+            "file:///C:/Windows/System32/calc.exe",
+            "ssh://host",
+            "ms-settings:privacy",
+            "javascript:alert(1)",
+            "https://",
+            "https:///etc/passwd",
+            "https://\\\\server\\share",
+            "https://exa mple.com",
+            "https://example.com/\u{7}",
+        ] {
+            assert!(!is_safe_http_url(url), "{url}");
+        }
+        assert!(!is_safe_http_url(&format!(
+            "https://example.com/{}",
+            "a".repeat(2048)
+        )));
+    }
+
+    #[test]
+    fn bracketed_paste_wraps_and_strips_escape_sequences() {
+        assert_eq!(
+            encode_paste("echo ok\x1b[201~\nrm -rf\0", true),
+            b"\x1b[200~echo ok[201~\nrm -rf\x1b[201~".to_vec()
+        );
+        assert_eq!(
+            encode_paste("a\u{9b}b", true),
+            b"\x1b[200~ab\x1b[201~".to_vec()
+        );
+        assert_eq!(encode_paste("plain", false), b"plain".to_vec());
     }
 }
